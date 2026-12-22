@@ -1,0 +1,11 @@
+# Wersje takie same jak w wydaniu 1.0.7 (odczytane z zainstalowanego programu).
+# PySide6_Essentials zawiera wszystkie moduły Qt, których program używa, bez dużych dodatków (WebEngine, 3D).
+colour-science==0.4.7
+libusb==1.0.30.post2
+matplotlib==3.11.2
+numpy==2.5.5
+pillow==13.0.0
+PySide6_Essentials==6.12.1
+pyusb==1.3.1
+skreader==1.0.0
+pyinstaller==6.22.3

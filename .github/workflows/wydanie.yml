@@ -1,0 +1,91 @@
+# Kompilacja SekonicLAB i wydanie na GitHubie.
+# - pull request: sama kompilacja z testem, instalator do pobrania jako artefakt, nic nie jest publikowane
+# - zmiana na main: jeśli wersja z APP_VERSION nie jest jeszcze wydana, powstaje wydanie
+# Wydanie jest szkicem, którego program nie widzi, dopóki ktoś nie kliknie "Publish release".
+# Zmienna repozytorium WYDANIE_OD_RAZU = true publikuje je bez tego kroku.
+name: Wydanie
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wydanie-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kompilacja:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      wersja: ${{ steps.wersja.outputs.wersja }}
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          architecture: x64
+          cache: pip
+
+      - name: Numer wersji
+        id: wersja
+        shell: bash
+        run: |
+          wersja=$(python -c "import kompiluj; print(kompiluj.read_version())" | tr -d '\r')
+          echo "wersja=$wersja" >> "$GITHUB_OUTPUT"
+
+      - name: Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version 6.7.1 --yes --no-progress
+            exit $LASTEXITCODE
+          }
+
+      - name: Biblioteki
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Program, test i instalator
+        run: python kompiluj.py
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: instalator
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
+
+  # Osobne zadanie, żeby token z prawem zapisu nie był dostępny dla bibliotek pobieranych przy kompilacji.
+  wydanie:
+    needs: kompilacja
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WERSJA: ${{ needs.kompilacja.outputs.wersja }}
+      OD_RAZU: ${{ vars.WYDANIE_OD_RAZU }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: instalator
+          path: output
+
+      - name: Wydanie
+        run: bash wydaj.sh
