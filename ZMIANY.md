@@ -1,5 +1,46 @@
 # SekonicLAB: lista zmian
 
+## Wersja 1.1.0
+
+### Pliki GL Optics: ten sam układ co w GL SpectroSoft
+
+- Pliki CSV i MMG mają teraz wszystkie pola z plików GL, w tej samej kolejności i z tym samym zapisem liczb:
+  - **CSV**: opis miernika (45 pól) i widmo od 340 do 780 nm,
+  - **MMG**: 47 pól miernika, widmo piksel po pikselu i wszystkie wskaźniki, w tym PAR, ChErr, EML, RfSkin, CRI według ISO 3664 i wykres TM-30.
+- Plik `SL_` nie zmienił się.
+
+### Pomiary z GL SPECTIS
+
+- Pomiar zapamiętuje komplet danych z miernika: surowe widmo, temperatury, czas integracji, kalibrację i wskaźniki. Są one też w projekcie JSON, więc eksport po ponownym otwarciu projektu jest taki sam.
+- Wskaźniki, których miernik nie przyśle, liczy program.
+- Zakładka „Pomiar bieżący” ma nową tabelę „GL SPECTIS” z tymi danymi. Widać ją tylko przy pomiarach z tego miernika.
+- Ostatnia odpowiedź miernika zapisuje się w folderze ustawień programu jako `gl_ostatnia_odpowiedz.xml`. Przydaje się do sprawdzenia, co miernik wysyła.
+
+### Czego program nie uzupełni sam
+
+- **Danych miernika** (temperatury, czas integracji, kalibracja), jeśli miernik ich nie przyśle. Pola zostają wtedy puste. Tak jest zawsze przy pomiarach z Sekonica.
+- **MIvis, MIuv i UV content**. Do ich policzenia potrzebne są tablice normy ISO 23603, które nie są publiczne. Bez danych z miernika jest tam `NaN`.
+- **Widma 340–379 nm** przy pomiarach z Sekonica i ze starszych projektów. Są tam zera.
+- **PAR** jest przybliżeniem dopasowanym do 14 pomiarów. Na nich różnica nie przekracza 0,03 %, a przy słabym świetle z dużą ilością podczerwieni może sięgnąć 3 %.
+- **M-EDI** liczone przez program jest zgodne z normą CIE S 026. GL podaje wartości inne zwykle o około 1 %.
+
+### Wygląd
+
+- Logo nie ma już białego podkładu.
+- Długa ścieżka folderu eksportu nie rozpycha już panelu bocznego. To przez nią przyciski i napisy były ucięte z prawej strony.
+- Panel boczny i kolumny w zakładkach 5 i 6 są zawsze tak szerokie, jak ich zawartość.
+- Wykresy zajmują całe wolne miejsce, a opisy osi nie są ucinane. W niższym oknie znikał opis „Długość fali”, a nad wykresem zostawał pusty pas.
+- W nazwach, np. „Measurement Data & Charts”, nie znika już znak „&”.
+- Okna nie da się zwęzić tak, żeby przyciski na górnym pasku zachodziły na siebie.
+
+### Co było testowane, a co nie
+
+- 14 pomiarów MMG z GL Optics wczytano do programu jako odpowiedzi miernika i zapisano ponownie. Każdy plik różni się od oryginału jednym wierszem na pomiar: zakresem osi wykresu.
+- 11 plików CSV odtworzonych w ten sam sposób jest identycznych z oryginałami.
+- Nie testowano prawdziwego GL SPECTIS ani otwierania plików w GL SpectroSoft.
+
+---
+
 ## Wersja 1.0.10
 
 ### Eksport CSV: dwa rodzaje plików

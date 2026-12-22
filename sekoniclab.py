@@ -50,6 +50,7 @@ from xml.sax.saxutils import escape as _xml_escape
 import zipfile
 from pathlib import Path
 from datetime import datetime
+from decimal import Decimal
 from dataclasses import dataclass, asdict
 from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -94,6 +95,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QStackedWidget,
+    QStyle,
     QSizePolicy,
     QTextBrowser,
     QDialog,
@@ -103,7 +105,7 @@ from PySide6.QtWidgets import (
 import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.figure import Figure, SubplotParams
+from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Polygon, Wedge, Ellipse
 import matplotlib.colors as mcolors
 
@@ -113,11 +115,12 @@ import colour
 # ==============================================================================
 # WERSJA APLIKACJI, USB I AKTUALIZACJA ONLINE
 # ==============================================================================
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.1.0"
 APP_DISPLAY_NAME = f"SekonicLAB v{APP_VERSION}"
 GL_SPECTIS_DEFAULT_PORT = 12000
 GL_SPECTIS_SCAN_PORTS = (12000, 13000, 8080, 5000)
 GL_SPECTROSOFT_PORT = 12001                    # serwer TCP programu GL SPECTROSOFT (wersja PRO i wyższe), z instrukcji GL Optic
+GL_LAST_REPLY_FILE = "gl_ostatnia_odpowiedz.xml"   # w folderze ustawień programu
 GL_MEASURE_REQUEST = '<request name="measure" />'   # polecenie pomiaru z tej samej instrukcji
 GL_USB_HOST = "usb:"                           # zamiast adresu IP: połączenie kablem (dwukropek wyklucza pomyłkę z nazwą hosta)
 APP_LANG = "en"
@@ -633,6 +636,43 @@ def _atomic_write(path, write_fn, *, encoding: str = "utf-8", errors: Optional[s
         except OSError:
             pass
         raise
+
+
+def _breakable_path(path: object) -> str:
+    """Ścieżka, którą etykieta może złamać w dowolnym miejscu. Bez tego długa nazwa folderu rozpycha cały panel."""
+    return "\u200b".join(str(path))
+
+
+def _fit_figure_margins(fig):
+    """Ustawia marginesy wykresu w pikselach ekranu, żeby tytuł i opisy osi mieściły się przy każdej wielkości okna.
+
+    Figure.clear() przywraca marginesy domyślne, a te podane jako ułamek ucinały opis osi w niskim oknie.
+    """
+    left, right, top, bottom, gap_x, gap_y = fig.margins_px
+    width, height = fig.get_size_inches() * 100.0
+    kx = min(1.0, 0.7 * width / (left + right))
+    ky = min(1.0, 0.7 * height / (top + bottom))
+    grid = fig.axes[0].get_subplotspec().get_gridspec() if fig.axes else None
+    cols, rows = (grid.ncols, grid.nrows) if grid is not None else (1, 1)
+    free_w = width - (left + right) * kx
+    free_h = height - (top + bottom) * ky
+    gap_x = min(gap_x, 0.3 * free_w)
+    gap_y = min(gap_y, 0.3 * free_h / rows)
+    fig.subplots_adjust(
+        left=left * kx / width, right=1.0 - right * kx / width,
+        top=1.0 - top * ky / height, bottom=bottom * ky / height,
+        wspace=gap_x * cols / (free_w - gap_x * (cols - 1)),
+        hspace=gap_y * rows / (free_h - gap_y * (rows - 1)),
+    )
+    # Tytuł szerszy niż jego wykres z marginesem zmniejsza się, zamiast nachodzić na sąsiedni
+    slot = (free_w - gap_x * (cols - 1)) / cols + 2.0 * right * kx
+    for ax in fig.axes:
+        if ax.get_title():
+            full_size = ax.__dict__.setdefault("_title_full_size", ax.title.get_fontsize())
+            ax.title.set_fontsize(full_size)
+            title_width = ax.title.get_window_extent().width * 100.0 / fig.dpi
+            if title_width > slot:
+                ax.title.set_fontsize(max(6.0, full_size * slot / title_width))
 
 
 def _log_html(msg: str) -> str:
@@ -1379,6 +1419,7 @@ class MeasurementResult:
     name: str = ""
     visible: bool = True
     color: str = ""
+    gl_data: Optional[dict] = None   # tylko GL SPECTIS: surowe widmo, stan urządzenia i wskaźniki z miernika (build_gl_data)
 
 
 def qa_label(res: "MeasurementResult", empty: str = "") -> str:
@@ -2162,13 +2203,380 @@ class IESPhotometryBuilder:
 # ==============================================================================
 # PLIKI W UKŁADZIE GL OPTIC (CSV I MMG)
 # ==============================================================================
-# Układ odtworzony z plików z GL SPECTIS 1.0 touch i GL SpectroSoft 3.1. Zapisywane jest tylko to, co program
-# zna lub liczy: bez danych miernika GL (czas integracji, temperatury, kalibracja) i bez wskaźników,
-# które GL liczy po swojemu (np. PAR, ChErr, EML).
+# Układ odtworzony z plików z GL SPECTIS 1.0 touch i GL SpectroSoft 3.1: te same pola, w tej samej kolejności.
+# Pomiar z GL SPECTIS niesie w `MeasurementResult.gl_data` wszystko, co przysłał miernik: surowe piksele widma,
+# stan urządzenia i wskaźniki. Czego miernik nie przysłał, to program liczy; pole, którego nie da się poznać,
+# zostaje puste (stan) albo NaN (wskaźnik), tak jak robi to GL.
+GL_CSV_VERSION = "3.1.137"         # wersje programów GL, których układ plików jest tu odtworzony
+GL_PRESENTER_VERSION = "3.1.131"
+GL_RESULTS_VERSION = "3.0.45"
 GL_SPECTRAL_UNIT = "mW/m^2/nm"
-GL_LUX_COEFFICIENT = "3.415"   # 683 lm/W * 5 nm / 1000, czyli przelicznik z mW/m²/nm na lx przy kroku 5 nm
-GL_CCT_OUT_OF_RANGE = 25100.0  # wartość wpisywana przez GL, gdy CCT wychodzi poza zakres
+GL_LUX_COEFFICIENT = "3.415"       # 683 lm/W * 5 nm / 1000, czyli przelicznik z mW/m²/nm na lx przy kroku 5 nm
+GL_CCT_RANGE = (900, 25100)        # GL wpisuje wartość graniczną, gdy CCT wychodzi poza zakres
 GL_DEVICE_NAMES = {"usb": "Sekonic C-800", "gl_spectis_wifi": "GL SPECTIS 1.0 touch"}   # czytelna nazwa zamiast klucza źródła
+GL_WL_1NM = np.arange(340.0, 781.0, 1.0)
+GL_WL_5NM = GL_WL_1NM[::5]
+
+# Pola stanu w kolejności z plików MMG: (nazwa, podpis). Dwa pola GL zapisuje podwójnie, z różnym podpisem.
+GL_STATUS_FIELDS: Tuple[Tuple[str, str], ...] = tuple(
+    (caption.rstrip("."), caption) for caption in (
+        "date", "device sensor temperature", "device serial number", "integration time..", "repeat count..",
+        "coefficient_y_unit1", "firmware_number", "trigger status", "temperature from measurement", "ambient_multiplier",
+        "signalLevel", "maximum measurement", "device type", "coefficient_y_unit2", "thermal characteristic file",
+        "coefficient_y", "spectrometer voltage", "lut_coefficient", "ambient_skip_rows", "dark current mean",
+        "minimum wavelength", "profile version", "ADC temperature", "photodiode voltage", "maximum wavelength",
+        "minimum measurement", "uvVisEnergyRatio", "spectrometer processor voltage", "repeat count", "temperature",
+        "correction characteristic file", "dark temperature", "spectrometer processor number",
+        "maximum measurement linearized", "internalSignalLevel", "sensor number", "rfid full power", "ambient_cache",
+        "integration time", "uvVisPoint", "phototmeter mVDec", "spectrometer processor temperature", "uvVisPeakRatio",
+        "measuring head", "calibration date", "rfid signal level", "deltaTBase",
+    )
+)
+GL_RESULT_FIELDS: Tuple[Tuple[str, str], ...] = tuple(
+    (name, "Melanopic ratio" if name == "EMLR" else name) for name in (
+        "x2", "y2", "Y2", "u2", "v2", "u2'", "v2'", "CCT", "ColPeak", "Radiometric", "PPFD", "PAR",
+        "Ra", *(f"R{i:02d}" for i in range(1, 16)),
+        "isoRa", *(f"isoR{i:02d}" for i in range(1, 16)), "isoChErr", "isoMivis", "isoMiuv", "isoUVContent",
+        "ChErr", "Mivis", "Miuv", "UVContent",
+        "Rf", "Rg", "RfSkin", *(f"{p}{i:02d}" for p in ("Rfh", "Rfhc", "Rfhs") for i in range(1, 17)),
+        "CVG", "EML", "EMLR", "M-EDI",
+    )
+)
+# Wskaźniki metameryzmu i UV (ISO 23603) wymagają tablic z normy, której program nie ma: podaje je tylko miernik
+GL_METER_ONLY_RESULTS = ("isoMivis", "isoMiuv", "isoUVContent", "Mivis", "Miuv", "UVContent")
+# Wskaźniki pokazywane w zakładce Pomiar bieżący: (nazwa GL, opis, jednostka). Pozostałe są już na kafelkach.
+GL_PANEL_RESULTS = (
+    ("PAR", "PAR", "mW/m²"), ("EML", "EML", "lx"), ("EMLR", "Melanopic ratio", ""), ("RfSkin", "TM-30 Rf,skin", ""),
+    ("ChErr", "ChErr", ""), ("Mivis", "MIvis", ""), ("Miuv", "MIuv", ""), ("UVContent", "UV content", ""),
+    ("isoRa", "ISO 3664 Ra (D50)", ""), ("isoChErr", "ISO 3664 ChErr (D50)", ""), ("isoMivis", "ISO 3664 MIvis (D50)", ""),
+    ("isoMiuv", "ISO 3664 MIuv (D50)", ""), ("isoUVContent", "ISO 3664 UV content (D50)", ""),
+)
+
+# Waga PAR 400–710 nm co 5 nm. GL nie publikuje swojej krzywej, więc jest dopasowana do 14 pomiarów z GL SPECTIS:
+# odchyłka poniżej 0,1 %, a przy bardzo słabym świetle z dużą ilością podczerwieni do 3 %.
+_GL_PAR_WEIGHTS = np.array((
+    "0.9826 0.9825 0.9824 0.9821 0.9814 0.9800 0.9779 0.9748 0.9707 0.9660 0.9609 0.9549 0.9468 0.9351 0.9182 "
+    "0.8948 0.8641 0.8259 0.7803 0.7282 0.6710 0.6112 0.5518 0.4962 0.4478 0.4096 0.3837 0.3707 0.3700 0.3790 "
+    "0.3951 0.4156 0.4382 0.4614 0.4839 0.5047 0.5236 0.5408 0.5570 0.5731 0.5903 0.6094 0.6311 0.6553 0.6814 "
+    "0.7081 0.7341 0.7577 0.7776 0.7926 0.8022 0.8059 0.8034 0.7951 0.7814 0.7627 0.7400 0.7138 0.6851 0.6545 "
+    "0.6228 0.5906 0.5581 "
+).split(), dtype=float)
+
+
+def parse_gl_details(raw_text: str) -> dict:
+    """Część odpowiedzi miernika, której nie ma w samym widmie: stan urządzenia i wskaźniki (układ MMG albo wiersze tekstu)."""
+    details = {"status": [], "results": [], "results_text": {}}
+    start = str(raw_text or "").find("<")
+    if start < 0:
+        return details
+    try:
+        root = _safe_xml_fromstring(raw_text[start:].strip())
+    except (ValueError, ET.ParseError):
+        return details
+
+    def text_rows(elem: ET.Element, fields: Tuple[Tuple[str, str], ...]) -> Dict[str, str]:
+        """Wiersze "nazwa wartość", np. "integration time 43137". Nazwy mogą mieć spacje, więc najdłuższa pasująca wygrywa."""
+        names = sorted({name for name, _ in fields}, key=len, reverse=True)
+        found: Dict[str, str] = {}
+        for line in (elem.text or "").splitlines():
+            line = line.strip()
+            for name in names:
+                rest = line[len(name):]
+                if line.startswith(name) and rest[:1] in (" ", "\t", ":", "=", ";"):
+                    found.setdefault(name, rest.strip(" \t:=;"))
+                    break
+        return found
+
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1].lower()
+        if tag not in ("status", "results"):
+            continue
+        rows = [
+            [str(p.get("name"))[:80], str(p.get("caption") or p.get("name"))[:80], str(p.text or "")[:2000]]
+            for p in elem if p.get("name")
+        ][:400]
+        if tag == "status":
+            details["status"] = rows or [[n, n, v[:200]] for n, v in text_rows(elem, GL_STATUS_FIELDS).items()]
+        elif rows:
+            details["results"] = rows
+        else:
+            for name, value in text_rows(elem, GL_RESULT_FIELDS).items():
+                number = _safe_float(value.split()[0]) if value else None   # po liczbie może stać jednostka
+                if number is not None:
+                    details["results_text"][name] = number
+    return details
+
+
+def build_gl_data(
+    details: dict, wavelengths: np.ndarray, values: np.ndarray, native_lux: Optional[float], dark_spd: Optional[np.ndarray]
+) -> dict:
+    """Dane GL zapisywane razem z pomiarem. Widmo zostaje takie, jak przyszło: w mW/m²/nm, z wartościami ujemnymi."""
+    wl = np.asarray(wavelengths, dtype=float)
+    val = np.where(np.isfinite(values), np.asarray(values, dtype=float), 0.0)
+    raw_lux = _gl_lux(np.interp(GL_WL_5NM, wl, val))
+    if native_lux is not None and native_lux > 0 and raw_lux > 0:
+        if abs(native_lux / raw_lux - 1.0) > 0.02:   # widmo w innej jednostce niż mW/m²/nm
+            val = val * (native_lux / raw_lux)
+    else:
+        val = val * 1000.0
+    data = {
+        "status": details["status"],
+        "results": details["results"],
+        "results_text": details["results_text"],
+        "wavelengths": wl.tolist(),
+        "values": val.tolist(),
+    }
+    if dark_spd is not None and len(dark_spd) == len(WAVELENGTHS):
+        # Program odjął tło, więc wskaźniki z miernika już nie opisują tego widma
+        val = val - np.interp(wl, WAVELENGTHS, dark_spd, left=0.0, right=0.0) * 1000.0
+        data.update(values=val.tolist(), results=[], results_text={})
+    return data
+
+
+def load_gl_data(raw: object) -> Optional[dict]:
+    """Dane GL z pliku projektu. Zwraca None, gdy ich nie ma albo są uszkodzone."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        wl = [float(v) for v in raw["wavelengths"]]
+        val = [float(v) for v in raw["values"]]
+        if not 20 <= len(wl) == len(val) <= 5000 or not all(map(math.isfinite, wl + val)):
+            return None
+        if any(a >= b for a, b in zip(wl, wl[1:])):
+            return None
+        rows = {
+            key: [[str(cell)[:2000] for cell in row] for row in raw.get(key, [])[:400] if len(row) == 3]
+            for key in ("status", "results")
+        }
+        text_results = {str(k)[:80]: float(v) for k, v in dict(raw.get("results_text", {})).items() if math.isfinite(float(v))}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {**rows, "results_text": text_results, "wavelengths": wl, "values": val}
+
+
+def _gl_rows(res: MeasurementResult) -> Tuple[np.ndarray, np.ndarray]:
+    """Widmo w mW/m²/nm: piksele GL SPECTIS albo siatka 340–780 nm z zerami tam, gdzie miernik nie sięga."""
+    if res.gl_data:
+        return np.array(res.gl_data["wavelengths"]), np.array(res.gl_data["values"])
+    spd = np.nan_to_num(np.asarray(res.spd, dtype=float), posinf=0.0, neginf=0.0) * 1000.0
+    return GL_WL_1NM, np.interp(GL_WL_1NM, res.wavelengths, spd, left=0.0, right=0.0)
+
+
+@lru_cache(maxsize=1)
+def _gl_tables() -> dict:
+    """Tablice CIE co 5 nm (340–780 nm), na których liczy GL. Poniżej początku tablicy próbki mają jej pierwszą wartość."""
+    from colour.colorimetry.datasets import SDS_BASIS_FUNCTIONS_CIE_ILLUMINANT_D_SERIES as basis
+    from colour.quality.cfi2017 import load_TCS_CIE2017
+    from colour.quality.datasets.tcs import SDS_TCS
+
+    def sampled(sd, below: Optional[float] = None) -> np.ndarray:
+        return np.interp(GL_WL_5NM, sd.wavelengths, np.asarray(sd.values, dtype=float), left=below)
+
+    def observer(name: str) -> np.ndarray:
+        cmfs = colour.MSDS_CMFS[name]
+        return np.stack([np.interp(GL_WL_5NM, cmfs.wavelengths, cmfs.values[:, i], left=0.0) for i in range(3)], axis=1)
+
+    tcs = SDS_TCS["CIE 2024"]
+    ces = load_TCS_CIE2017(colour.SpectralShape(380, 780, 5))
+    tables = {
+        "xyz2": observer("CIE 1931 2 Degree Standard Observer"),
+        "xyz10": observer("CIE 1964 10 Degree Standard Observer"),
+        "daylight": np.stack([sampled(basis[k]) for k in ("S0", "S1", "S2")]),
+        "tcs": np.stack([sampled(tcs[f"TCS{i:02d}"]) for i in range(1, 16)]),
+        "ces": np.stack([np.interp(GL_WL_5NM, ces.wavelengths, column) for column in np.asarray(ces.values).T]),
+        "melanopic": np.interp(GL_WL_5NM, WAVELENGTHS, ColorimetryEngine._build_melanopic_curve(), left=0.0),
+        "par": np.interp(GL_WL_5NM, np.arange(400.0, 711.0, 5.0), _GL_PAR_WEIGHTS, left=0.0, right=0.0),
+    }
+    temps = np.arange(GL_CCT_RANGE[0], GL_CCT_RANGE[1] + 1, dtype=float)
+    visible = GL_WL_5NM >= 380.0
+    tables["cct"] = temps
+    tables["cct_uv"] = _gl_uv(np.where(visible, _gl_planck(temps[:, None]), 0.0) @ tables["xyz2"])
+    return tables
+
+
+def _gl_planck(temp) -> np.ndarray:
+    wl = GL_WL_5NM * 1e-9
+    return (wl / 560e-9) ** -5 / np.expm1(1.4388e-2 / (wl * temp))
+
+
+def _gl_daylight(temp: float) -> np.ndarray:
+    if temp <= 7000.0:
+        x = -4.6070e9 / temp**3 + 2.9678e6 / temp**2 + 0.09911e3 / temp + 0.244063
+    else:
+        x = -2.0064e9 / temp**3 + 1.9018e6 / temp**2 + 0.24748e3 / temp + 0.237040
+    y = -3.0 * x * x + 2.870 * x - 0.275
+    m = 0.0241 + 0.2562 * x - 0.7341 * y
+    weights = np.array([1.0, (-1.3515 - 1.7703 * x + 5.9114 * y) / m, (0.0300 - 31.4424 * x + 30.0717 * y) / m])
+    return weights @ _gl_tables()["daylight"]
+
+
+def _gl_uv(xyz: np.ndarray) -> np.ndarray:
+    """CIE 1960 u, v."""
+    denom = xyz[..., 0] + 15.0 * xyz[..., 1] + 3.0 * xyz[..., 2]
+    return np.stack([4.0 * xyz[..., 0] / denom, 6.0 * xyz[..., 1] / denom], axis=-1)
+
+
+def _gl_lux(spd_5nm: np.ndarray) -> float:
+    return float(GL_LUX_COEFFICIENT) * float(spd_5nm @ _gl_tables()["xyz2"][:, 1])
+
+
+def _gl_cri(spd: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """R1–R15 wg CIE 13.3."""
+    t = _gl_tables()
+    white, white_ref = spd @ t["xyz2"], ref @ t["xyz2"]
+    xyz, xyz_ref = (t["tcs"] * spd) @ t["xyz2"], (t["tcs"] * ref) @ t["xyz2"]
+
+    def cd(uv):
+        return (4.0 - uv[..., 0] - 10.0 * uv[..., 1]) / uv[..., 1], (1.708 * uv[..., 1] + 0.404 - 1.481 * uv[..., 0]) / uv[..., 1]
+
+    uv_ref = _gl_uv(white_ref)
+    (ck, dk), (cr, dr), (ci, di) = cd(_gl_uv(white)), cd(uv_ref), cd(_gl_uv(xyz))
+    c_adapted, d_adapted = cr / ck * ci, dr / dk * di
+    denom = 16.518 + 1.481 * c_adapted - d_adapted
+    uv = np.stack([(10.872 + 0.404 * c_adapted - 4.0 * d_adapted) / denom, 5.520 / denom], axis=-1)
+
+    def uvw(points, y_rel):
+        w = 25.0 * np.cbrt(100.0 * y_rel) - 17.0
+        return np.column_stack([13.0 * w[:, None] * (points - uv_ref), w])
+
+    delta = uvw(_gl_uv(xyz_ref), xyz_ref[:, 1] / white_ref[1]) - uvw(uv, xyz[:, 1] / white[1])
+    return 100.0 - 4.6 * np.sqrt((delta**2).sum(axis=1))
+
+
+def _gl_cam02ucs(spd: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """J'a'b' i kąt barwy 99 próbek TM-30. Ujemna odpowiedź czopka daje NaN, tak jak w GL."""
+    t = _gl_tables()
+    spd = spd * (100.0 / (spd @ t["xyz10"][:, 1]))
+    xyz, white = (t["ces"] * spd) @ t["xyz10"], spd @ t["xyz10"]
+    cat02 = np.array([[0.7328, 0.4296, -0.1624], [-0.7036, 1.6975, 0.0061], [0.0030, 0.0136, 0.9834]])
+    hpe = np.array([[0.38971, 0.68898, -0.07868], [-0.22981, 1.18340, 0.04641], [0.0, 0.0, 1.0]]) @ np.linalg.inv(cat02)
+    # Warunki TM-30: L_A = 100 cd/m², Y_b = 20, otoczenie średnie, pełna adaptacja
+    k = 1.0 / 501.0
+    f_l = 0.2 * k**4 * 500.0 + 0.1 * (1.0 - k**4) ** 2 * 500.0 ** (1.0 / 3.0)
+    n = 0.2
+    n_bb, z = 0.725 * n**-0.2, 1.48 + math.sqrt(n)
+
+    def response(points):
+        cones = (points @ cat02.T * (100.0 / (cat02 @ white))) @ hpe.T
+        p = (f_l * np.where(cones >= 0.0, cones, np.nan) / 100.0) ** 0.42
+        return 400.0 * p / (p + 27.13) + 0.1
+
+    def achromatic(r):
+        return (2.0 * r[:, 0] + r[:, 1] + r[:, 2] / 20.0 - 0.305) * n_bb
+
+    r = response(xyz)
+    a = r[:, 0] - 12.0 * r[:, 1] / 11.0 + r[:, 2] / 11.0
+    b = (r[:, 0] + r[:, 1] - 2.0 * r[:, 2]) / 9.0
+    hue = np.degrees(np.arctan2(b, a)) % 360.0
+    rad = np.radians(hue)
+    e_t = 0.25 * (np.cos(rad + 2.0) + 3.8)
+    temp = 50000.0 / 13.0 * n_bb * e_t * np.hypot(a, b) / (r[:, 0] + r[:, 1] + 21.0 * r[:, 2] / 20.0)
+    j = 100.0 * (achromatic(r) / achromatic(response(white[None]))) ** (0.69 * z)
+    m = temp**0.9 * np.sqrt(j / 100.0) * (1.64 - 0.29**n) ** 0.73 * f_l**0.25
+    m_ucs = np.log1p(0.0228 * m) / 0.0228
+    return np.column_stack([1.7 * j / (1.0 + 0.007 * j), m_ucs * np.cos(rad), m_ucs * np.sin(rad)]), hue
+
+
+def _gl_tm30(spd: np.ndarray, cct: float) -> Tuple[Dict[str, float], bytes]:
+    """Rf, Rg, Rf,skin, wartości 16 przedziałów i punkty wykresu CVG wg ANSI/IES TM-30-18."""
+    temp = min(max(cct, 1000.0), 20000.0)
+    if temp < 4000.0:
+        ref = _gl_planck(temp)
+    elif temp > 5000.0:
+        ref = _gl_daylight(temp)
+    else:
+        y10 = _gl_tables()["xyz10"][:, 1]
+        planck, daylight = _gl_planck(temp), _gl_daylight(temp)
+        mix = (temp - 4000.0) / 1000.0
+        ref = (1.0 - mix) * planck / (planck @ y10) + mix * daylight / (daylight @ y10)
+    test, _ = _gl_cam02ucs(spd)
+    base, hue = _gl_cam02ucs(ref)
+    delta = np.sqrt(((test - base) ** 2).sum(axis=1))
+    bins = np.minimum((hue // 22.5).astype(int), 15)
+
+    def fidelity(d):
+        return 10.0 * np.log(np.exp((100.0 - 6.73 * d) / 10.0) + 1.0)
+
+    def bin_mean(values):   # pusty przedział daje NaN
+        return np.array([values[bins == i].mean(axis=0) if np.any(bins == i) else np.full(values.shape[1:], np.nan) for i in range(16)])
+
+    def area(p):
+        return abs(float(np.sum(p[:, 0] * np.roll(p[:, 1], -1) - p[:, 1] * np.roll(p[:, 0], -1))))
+
+    ab_test, ab_ref = bin_mean(test[:, 1:]), bin_mean(base[:, 1:])
+    angle = np.radians(22.5 * np.arange(16) + 11.25)
+    norm = np.hypot(ab_ref[:, 0], ab_ref[:, 1])
+    shift = ab_test - ab_ref
+    sample_rf = fidelity(delta)
+    out = {
+        "Rf": float(fidelity(delta.mean())),
+        "Rg": 100.0 * area(ab_test) / area(ab_ref),
+        "RfSkin": float(sample_rf[[14, 17]].mean()),
+    }
+    per_bin = (
+        ("Rfh", fidelity(bin_mean(delta))),
+        ("Rfhc", 100.0 * (shift[:, 0] * np.cos(angle) + shift[:, 1] * np.sin(angle)) / norm),
+        ("Rfhs", (shift[:, 1] * np.cos(angle) - shift[:, 0] * np.sin(angle)) / norm),
+    )
+    for prefix, values in per_bin:
+        out.update({f"{prefix}{i + 1:02d}": float(v) for i, v in enumerate(values)})
+    # CVG: dla każdego przedziału punkt odniesienia na okręgu o promieniu 65 i punkt pomiaru w tej samej skali
+    vectors = np.hstack([ab_ref, ab_test]) * (65.0 / norm)[:, None]
+    return out, np.where(np.isfinite(vectors), vectors, np.nan).astype(">f4").tobytes()
+
+
+def _gl_computed_results(res: MeasurementResult) -> Dict[str, object]:
+    """Wskaźniki policzone tak jak w GL: z widma razem z wartościami ujemnymi, przeważnie w kroku 5 nm."""
+    t = _gl_tables()
+    wl, val = _gl_rows(res)
+    s1 = np.interp(GL_WL_1NM, wl, val)
+    s5 = s1[::5]
+    out: Dict[str, object] = {}
+    with np.errstate(all="ignore"):
+        xyz = s5 @ t["xyz2"]
+        uv = _gl_uv(xyz)
+        lux = _gl_lux(s5)
+        out.update({
+            "x2": xyz[0] / xyz.sum(), "y2": xyz[1] / xyz.sum(), "Y2": lux,
+            "u2": uv[0], "v2": uv[1], "u2'": uv[0], "v2'": 1.5 * uv[1],
+            "ColPeak": wl[int(np.argmax(val))],
+            "Radiometric": s1[1:].sum(),
+            "PAR": 5.0 * (s5 @ t["par"]),
+            "EML": 5.0 * (s5 @ t["melanopic"]) / 1.202076,
+            "M-EDI": res.melanopic_edi_lx,
+        })
+        par = (GL_WL_1NM >= 400.0) & (GL_WL_1NM <= 700.0)
+        out["PPFD"] = (np.maximum(s1, 0.0) * GL_WL_1NM)[par].sum() * 1e-6 / (PLANCK_H * SPEED_OF_LIGHT * AVOGADRO_NA)
+        out["EMLR"] = out["EML"] / lux
+        if lux <= 0.0 or not np.all(np.isfinite(uv)):
+            return out   # brak światła: pozostałe wskaźniki nie istnieją
+
+        cct = float(t["cct"][int(np.argmin(((t["cct_uv"] - uv) ** 2).sum(axis=1)))])
+        out["CCT"] = cct
+        in_range = GL_CCT_RANGE[0] < cct < GL_CCT_RANGE[1]
+        d50 = _gl_daylight(5000.0)
+        ref = d50 if not in_range else (_gl_planck(cct) if cct < 5000.0 else _gl_daylight(cct))
+        for prefix, illuminant in (("", ref), ("iso", d50)):
+            samples = _gl_cri(s5, illuminant)
+            out[f"{prefix}Ra"] = samples[:8].mean()
+            out.update({f"{prefix}R{i + 1:02d}": v for i, v in enumerate(samples)})
+            # Błąd chromatyczności: odległość u'v' od źródła odniesienia dla obserwatora 10° (ISO 3664)
+            out[f"{prefix}ChErr"] = np.hypot(*((_gl_uv(s5 @ t["xyz10"]) - _gl_uv(illuminant @ t["xyz10"])) * (1.0, 1.5)))
+        tm30, vectors = _gl_tm30(s5, cct)
+        out.update(tm30)
+        encoded = base64.b64encode(vectors).decode("ascii")
+        out["CVG"] = "".join(encoded[i:i + 76] + "\n" for i in range(0, len(encoded), 76))
+    return out
+
+
+def _gl_fill(fields: Tuple[Tuple[str, str], ...], received: List[List[str]], own: Dict[str, str], empty: str) -> List[List[str]]:
+    """Komplet pól [nazwa, podpis, wartość]: to, co przysłał miernik, a w brakujących polach wartość z programu."""
+    if {(name, caption) for name, caption, _ in received} >= set(fields):
+        return received   # pełna odpowiedź miernika trafia do pliku bez zmian
+    given = {name: value for name, _, value in received}
+    known = {name for name, _ in fields}
+    rows = [[name, caption, given.get(name, own.get(name, empty))] for name, caption in fields]
+    return rows + [row for row in received if row[0] not in known]
 
 
 def _gl_date(res: MeasurementResult) -> str:
@@ -2180,100 +2588,108 @@ def _gl_date(res: MeasurementResult) -> str:
 
 def _gl_file_date(res: MeasurementResult) -> str:
     """Data w nazwie pliku tak jak w GL Optic, np. 2024-10-28T085718."""
-    return _sanitize_filename(_gl_date(res).replace(":", ""))
+    date = next((value for name, _, value in (res.gl_data or {}).get("status", []) if name == "date" and value), _gl_date(res))
+    return _sanitize_filename(date.replace(":", ""))
 
 
-def _gl_status(res: MeasurementResult) -> List[Tuple[str, str]]:
-    return [
-        ("coefficient_y", GL_LUX_COEFFICIENT),
-        ("coefficient_y_unit1", GL_SPECTRAL_UNIT),
-        ("coefficient_y_unit2", "lx"),
-        ("date", _gl_date(res)),
-        ("device type", GL_DEVICE_NAMES.get(res.source_label, res.source_label)),
-        ("software", f"SekonicLAB {APP_VERSION}"),
-    ]
+def _gl_status(res: MeasurementResult) -> List[List[str]]:
+    own = {
+        "date": _gl_date(res),
+        "coefficient_y": GL_LUX_COEFFICIENT,
+        "coefficient_y_unit1": GL_SPECTRAL_UNIT,
+        "coefficient_y_unit2": "lx",
+        "device type": GL_DEVICE_NAMES.get(res.source_label, res.source_label),
+    }
+    return _gl_fill(GL_STATUS_FIELDS, (res.gl_data or {}).get("status", []), own, "")
+
+
+def _gl_results(res: MeasurementResult) -> List[List[str]]:
+    cached = getattr(res, "_gl_results_cache", None)
+    if cached is not None:
+        return cached
+    data = res.gl_data or {}
+    own: Dict[str, str] = {}
+    received = data.get("results", [])
+    if not {(name, caption) for name, caption, _ in received} >= set(GL_RESULT_FIELDS):
+        numbers = _gl_computed_results(res)
+        if not res.gl_data and res.lux > 0:
+            numbers["Y2"] = float(res.lux)   # luksy z Sekonica, a nie z sumy widma, żeby plik zgadzał się z miernikiem
+        for name in (*GL_METER_ONLY_RESULTS, "PAR"):   # w tekstowej odpowiedzi miernika są dokładniejsze niż w programie
+            if name in data.get("results_text", {}):
+                numbers[name] = data["results_text"][name]
+        for name, value in numbers.items():
+            own[name] = value if isinstance(value, str) else (f"{value:.6f}" if math.isfinite(value) else "NaN")
+    rows = _gl_fill(GL_RESULT_FIELDS, received, own, "NaN")
+    res._gl_results_cache = rows
+    return rows
 
 
 def write_gl_csv(f, res: MeasurementResult) -> None:
-    """Jeden pomiar w układzie CSV GL SpectroSoft: opis, a pod nim widmo w mW/m²/nm z przecinkiem dziesiętnym."""
+    """Jeden pomiar w układzie CSV GL SpectroSoft: opis, a pod nim widmo 340–780 nm w mW/m²/nm z przecinkiem dziesiętnym."""
     writer = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
-    writer.writerow([";GL_SpectroSoft", "3.1.137", ""])
+    writer.writerow([";GL_SpectroSoft", GL_CSV_VERSION, ""])
     writer.writerow([";Name", _csv_safe_cell(res.name), ""])
     writer.writerow([";unit1", GL_SPECTRAL_UNIT, ""])
     writer.writerow([";unit2", "lx", ""])
     writer.writerow([";interpolation", "NN", ""])
-    for key, value in _gl_status(res):
-        writer.writerow([";status", key, _csv_safe_cell(value)])
+    status = {name: value for name, _, value in _gl_status(res)}
+    for name in sorted(status, key=str.lower):
+        writer.writerow([";status", name, _csv_safe_cell(status[name])])
     writer.writerow([";Wavelength [nm]", "Value [mW/m²/nm]", ""])
-    for wl, val in zip(res.wavelengths, res.spd):
-        number = np.format_float_positional(_finite_float(val) * 1000.0, precision=6, fractional=False, trim="-")
-        writer.writerow([f"{wl:.0f}", number.replace(".", ","), ""])
+    values = np.interp(GL_WL_1NM, *_gl_rows(res))
+    if res.gl_data:
+        values[-1] = values[-2]   # GL powtarza w wierszu 780 wartość z 779 nm
+    for wl, value in zip(GL_WL_1NM, values):
+        writer.writerow([f"{wl:.0f}", f"{value:g}".replace(".", ","), ""])
 
 
-def _gl_results(res: MeasurementResult) -> List[Tuple[str, Optional[float]]]:
-    """Wskaźniki pod nazwami GL. Brak wartości trafia do pliku jako NaN, tak jak w GL."""
-    rows: List[Tuple[str, Optional[float]]] = [
-        ("x2", res.cie_x),
-        ("y2", res.cie_y),
-        ("Y2", res.lux),
-        ("u2", res.cie_u_prime),
-        ("v2", res.cie_v_prime * 2.0 / 3.0),
-        ("u2'", res.cie_u_prime),
-        ("v2'", res.cie_v_prime),
-        ("CCT", min(res.cct, GL_CCT_OUT_OF_RANGE)),
-        ("ColPeak", res.peak_wl),
-        ("Radiometric", res.irradiance_mw_m2),
-        ("PPFD", res.ppfd),
-        ("Ra", res.ra),
-    ]
-    rows += [(f"R{i:02d}", res.cri_samples.get(i)) for i in range(1, 16)]
-    rows += [("Rf", res.tm30_rf), ("Rg", res.tm30_rg)]
-    for prefix, values, scale in (("Rfh", res.tm30_rfs, 1.0), ("Rfhc", res.tm30_rcs, 100.0), ("Rfhs", res.tm30_rhs, 1.0)):
-        for i in range(16):
-            value = float(values[i]) * scale if res.tm30_rf is not None and i < len(values) else None
-            rows.append((f"{prefix}{i + 1:02d}", value))
-    rows.append(("M-EDI", res.melanopic_edi_lx))
-    return rows
+def _gl_double(value: float) -> str:
+    """Liczba zapisana tak jak w plikach GL (notacja Java: 0.5, 27.97, -5.57E-4)."""
+    value = float(value)
+    if value == 0.0 or 1e-3 <= abs(value) < 1e7:
+        return repr(value)
+    digits, exponent = f"{Decimal(repr(value)).normalize():E}".split("E")
+    return f"{digits if '.' in digits else digits + '.0'}E{int(exponent)}"
 
 
 def build_gl_mmg_xml(measurements: List[Tuple[MeasurementResult, str]]) -> str:
     """Plik MMG programu GL SpectroSoft z jednym lub wieloma pomiarami. Do każdego pomiaru należy kolor linii #RRGGBB."""
     def text(value: object) -> str:
-        printable = "".join(ch if ch.isprintable() else " " for ch in str(value))   # XML nie dopuszcza znaków sterujących
+        printable = "".join(ch if ch.isprintable() or ch == "\n" else " " for ch in str(value))   # XML nie dopuszcza znaków sterujących
         return _xml_escape(printable, {'"': "&quot;"})
 
-    out = ['<?xml version="1.0" encoding="UTF-8"?>', "<measurement_group>"]
+    def parameters(rows: List[List[str]]) -> List[str]:
+        return [f'  <parameter caption="{text(caption)}" name="{text(name)}">{text(value)}</parameter>' for name, caption, value in rows]
+
+    out: List[str] = []
+    single = len(measurements) == 1
     for res, color in measurements:
-        spd_mw = [_finite_float(v) * 1000.0 for v in res.spd]
-        wl_min, wl_max = float(res.wavelengths[0]), float(res.wavelengths[-1])
-        margin = 0.02 * (wl_max - wl_min)
-        out += ['<measurement version="0.0.1">', " <status>"]
-        out += [f'  <parameter caption="{text(k)}" name="{text(k)}">{text(v)}</parameter>' for k, v in _gl_status(res)]
+        wl, values = _gl_rows(res)
+        top = float(np.max(np.interp(GL_WL_1NM, wl, values)))   # wysokość wykresu po otwarciu pliku
+        out += ['<measurement version="0.0.1">', " <status>", *parameters(_gl_status(res)), " </status>"]
         out += [
-            " </status>",
             " <data>",
-            f'  <range minimum="{wl_min:g}" maximum="{wl_max:g}"/>',
+            '  <range minimum="340" maximum="780"/>',
             f'  <coefficient_y value="{GL_LUX_COEFFICIENT}" unit1="{GL_SPECTRAL_UNIT}" unit2="lx"/>',
             '  <interpolation type="NN"/>',
-        ]
-        out += [f'  <row value="{val!r}" wavelength="{float(wl)!r}"/>' for wl, val in zip(res.wavelengths, spd_mw)]
-        out += [" </data>", f' <results software="{APP_VERSION}" version="0.0.2">']
-        for name, value in _gl_results(res):
-            shown = f"{value:.6f}" if value is not None and math.isfinite(value) else "NaN"
-            out.append(f'  <parameter caption="{name}" name="{name}">{shown}</parameter>')
-        out += [
+            *(f'  <row value="{_gl_double(v)}" wavelength="{_gl_double(w)}"/>' for w, v in zip(wl, values)),
+            " </data>",
+            f' <results software="{GL_RESULTS_VERSION}" version="0.0.2">',
+            *parameters(_gl_results(res)),
             " </results>",
-            ' <presenter source="device" spx_version="" version="3.1.131">',
-            f'  <zoom min_x="{wl_min - margin:g}" max_x="{wl_max + margin:g}" min_y="0" max_y="{1.02 * (max(spd_mw) or 1.0):g}"/>',
+            f' <presenter source="device" spx_version="" version="{GL_PRESENTER_VERSION}">',
+            f'  <zoom min_x="331.2" max_x="788.8" min_y="0" max_y="{1.02 * max(top, 1e-3):g}"/>',
             f'  <line color="{color.lstrip("#").lower()}" width="1"/>',
             '  <interpolation step="1"/>',
-            f'  <calculation range_min="{wl_min:g}" range_max="{wl_max:g}" norma="0" step="5"/>',
+            '  <calculation range_min="340" range_max="780" norma="0" step="5"/>',
         ]
         for chart in ("chart1931", "chart1960", "chart1976"):
             out += [f"  <{chart}>", '   <zoom y="0" width="1" x="0" height="1"/>', f"  </{chart}>"]
-        out += [f"  <caption>{text(res.name)}</caption>", " </presenter>", " <note></note>", "</measurement>"]
-    out.append("</measurement_group>")
-    return "\n".join(out) + "\n"
+        out += [f"  <caption>{text(res.name)}</caption>", " </presenter>", " <note></note>" if single else " <note/>", "</measurement>"]
+    # Plik pojedynczego pomiaru ma w GL końce wierszy CRLF w ramie pliku, a plik grupy wszędzie LF
+    eol = "\r\n" if single else "\n"
+    head = f'<?xml version="1.0" encoding="UTF-8"?>{eol}<measurement_group>{eol}'
+    return head + "\n".join(out) + f"\n</measurement_group>{eol}"
 
 
 # ==============================================================================
@@ -2651,6 +3067,7 @@ class GLSpectisWiFiClient:
         self.port = int(port or GL_SPECTIS_DEFAULT_PORT)
         self.timeout = max(1.0, float(timeout or 5.0))
         self.last_device_info: str = ""
+        self.last_details: Optional[dict] = None      # dane GL z ostatniego pomiaru (parse_gl_details + surowe widmo)
         self._io_lock = threading.Lock()              # kolejka poleceń do urządzenia (osobno od ustawień)
         self._cancel_event = threading.Event()
         self._sock_lock = threading.Lock()
@@ -2878,12 +3295,18 @@ class GLSpectisWiFiClient:
                 pass
         return cleaned[:240]
 
-    @staticmethod
-    def parse_spectrum_payload(raw_text: str) -> Tuple[np.ndarray, np.ndarray, Optional[float], str]:
+    @classmethod
+    def parse_spectrum_payload(cls, raw_text: str) -> Tuple[np.ndarray, np.ndarray, Optional[float], str]:
         """
         Parsuje odpowiedź pomiarową GL SPECTIS 1.0 Touch + Flicker (XML lub JSON).
         Zwraca (wavelengths, spd, native_lux, status_note).
         """
+        wls, spd, native_lux, note = cls._parse_raw_spectrum(raw_text)
+        return wls, np.maximum(spd, 0.0), native_lux, note
+
+    @staticmethod
+    def _parse_raw_spectrum(raw_text: str) -> Tuple[np.ndarray, np.ndarray, Optional[float], str]:
+        """Jak parse_spectrum_payload, ale widmo zachowuje wartości ujemne (szum ciemny), które GL zapisuje w plikach."""
         text = (raw_text or "").strip()
         if not text:
             raise RuntimeError("Pusta odpowiedź ze spektrometru GL SPECTIS.")
@@ -3059,7 +3482,10 @@ class GLSpectisWiFiClient:
         else:
             wls_arr = np.asarray(wls_list, dtype=float)
 
-        spd_arr = np.maximum(np.asarray(spd_list, dtype=float), 0.0)
+        spd_arr = np.asarray(spd_list, dtype=float)
+        if native_lux is None and re.search(r"\bmW/m|<measurement\b", text):
+            # Bez luksów z miernika skalę wyznacza jednostka podana w odpowiedzi. Dokument <measurement> GL jest w mW/m²/nm.
+            spd_arr = spd_arr / 1000.0
         note = "GL SPECTIS Wi-Fi"
         if flicker_parts:
             note += " | " + " | ".join(flicker_parts[:4])
@@ -3176,8 +3602,13 @@ class GLSpectisWiFiClient:
                     continue
                 if not resp:
                     continue
+                self._keep_last_reply(resp)
                 try:
                     result = self.parse_spectrum_payload(resp)
+                    raw_wls, raw_spd, raw_lux, _ = self._parse_raw_spectrum(resp)
+                    self.last_details = {
+                        **parse_gl_details(resp), "wavelengths": raw_wls, "values": raw_spd, "native_lux": raw_lux,
+                    }
                     if over_usb:
                         result = (*result[:3], result[3].replace("Wi-Fi", "USB", 1))
                 except Exception as exc:
@@ -3204,6 +3635,14 @@ class GLSpectisWiFiClient:
                     f"Nie udało się pobrać pomiaru z GL SPECTIS ({host}:{port}): {details or 'brak odpowiedzi'}",
                 )
             )
+
+    @staticmethod
+    def _keep_last_reply(resp: str):
+        """Zostawia ostatnią odpowiedź miernika na dysku: widać w niej, które dane GL SPECTIS naprawdę wysyła."""
+        try:
+            _atomic_write(_app_base_dir() / GL_LAST_REPLY_FILE, lambda f: f.write(resp), errors="replace", newline="")
+        except OSError:
+            pass   # plik jest tylko pomocą w diagnozie
 
     @staticmethod
     def _measure_variants(port: int, allow_under: bool) -> List[Tuple[str, str]]:
@@ -3851,12 +4290,16 @@ class SekonicHardwareAdapter:
         spd = np.maximum(spd + noise, 0.0)
         return wl, spd, None, ""
 
+    @staticmethod
+    def is_gl_mode(mode: str) -> bool:
+        return mode == "gl_spectis_wifi" or "gl spectis" in str(mode or "").lower()
+
     def measure(
         self, mode: str, allow_under: bool = False
     ) -> Tuple[np.ndarray, np.ndarray, Optional[float], str]:
         if mode == "usb" or str(mode).startswith("Sekonic C-800"):
             return self._acquire_real_c800(allow_under=allow_under)
-        if mode == "gl_spectis_wifi" or "gl spectis" in str(mode or "").lower():
+        if self.is_gl_mode(mode):
             return self.gl_wifi.measure(allow_under=allow_under)
         return self._acquire_simulated(mode, dark=allow_under)
 
@@ -3932,6 +4375,11 @@ class MeasurementWorker(QThread):
                 name=self.name,
                 color=self.color,
             )
+            if self.adapter.is_gl_mode(self.mode):
+                details = self.adapter.gl_wifi.last_details
+                result.gl_data = build_gl_data(
+                    details, details["wavelengths"], details["values"], details["native_lux"], self.dark_spd
+                )
             # Wynik niesie decyzje z chwili uruchomienia, bo seria mogła się w międzyczasie zatrzymać
             result._save_sample = self.save_sample
             result._series_token = self.series_token
@@ -5408,9 +5856,10 @@ class ReportDesignerWidget(QWidget):
         if kind == "report":
             self.lbl_props_header.setText(t_bi("Properties — Report", "Właściwości — Raport"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             form.setSpacing(5)
 
-            chk_sync_meta = QCheckBox(t_bi("Sync header from 'Project & Metadata'", "Pobieraj nagłówek z 'Projekt i Metadane'"))
+            chk_sync_meta = QCheckBox(t_bi("Sync header from 'Project && Metadata'", "Pobieraj nagłówek z 'Projekt i Metadane'"))
             chk_sync_meta.setChecked(bool(self.cfg.get("sync_project_metadata", True)))
             chk_sync_meta.toggled.connect(lambda v: (
                 self.cfg.__setitem__("sync_project_metadata", bool(v)),
@@ -5476,7 +5925,7 @@ class ReportDesignerWidget(QWidget):
                 self._schedule_preview_refresh(),
             ))
 
-            form.addRow("", chk_sync_meta)
+            form.addRow(chk_sync_meta)
             form.addRow(t_bi("Title:", "Tytuł:"), ed_title)
             form.addRow(t_bi("Subtitle:", "Podtytuł:"), ed_sub)
             form.addRow(t_bi("Author:", "Autor:"), ed_auth)
@@ -5484,13 +5933,14 @@ class ReportDesignerWidget(QWidget):
             form.addRow(t_bi("PDF/HTML name:", "Nazwa PDF/HTML:"), ed_rep_tpl)
             form.addRow(t_bi("PNG name:", "Nazwa PNG:"), ed_png_tpl)
             form.addRow(t_bi("Page mode:", "Tryb stron:"), chk_per_meas)
-            form.addRow("", chk_overview)
-            form.addRow("", chk_ov_ch)
+            form.addRow(chk_overview)
+            form.addRow(chk_ov_ch)
             lay.addLayout(form)
 
         elif kind == "page_setup":
             self.lbl_props_header.setText(t_bi("Properties — Page Setup", "Właściwości — Ustawienia strony"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_ori = QComboBox()
             _populate_combo(cmb_ori, ["Pozioma (Landscape)", "Pionowa (Portrait)"], self.cfg.get("orientation", "Pozioma (Landscape)"))
             cmb_ori.currentIndexChanged.connect(lambda _i, cb=cmb_ori: (self.cfg.__setitem__("orientation", cb.currentData()), self._schedule_preview_refresh()))
@@ -5522,15 +5972,16 @@ class ReportDesignerWidget(QWidget):
 
             form.addRow(t_bi("Orientation:", "Orientacja:"), cmb_ori)
             form.addRow(t_bi("Margins:", "Marginesy:"), sp_mar)
-            form.addRow("", chk_foot)
+            form.addRow(chk_foot)
             form.addRow(t_bi("Pagination:", "Podział:"), chk_pm)
-            form.addRow("", chk_ov)
+            form.addRow(chk_ov)
             lay.addLayout(form)
 
         elif kind == "section":
             s_info = self.cfg["sections"][sub]
             self.lbl_props_header.setText(t_bi(f"Properties — {s_info['label']}", f"Właściwości — {s_info['label']}"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             chk_en = QCheckBox(t_bi("Include section in report", "Uwzględnij sekcję w raporcie"))
             chk_en.setChecked(bool(s_info["enabled"]))
             chk_en.toggled.connect(lambda v, s=sub: (
@@ -5544,13 +5995,14 @@ class ReportDesignerWidget(QWidget):
                 self._update_tree_in_place(),
                 self._schedule_preview_refresh(),
             ))
-            form.addRow("", chk_en)
+            form.addRow(chk_en)
             form.addRow(t_bi("Heading:", "Nagłówek:"), ed_lbl)
             lay.addLayout(form)
 
         elif kind == "folder" and sub == "charts":
             self.lbl_props_header.setText(t_bi("Properties — Charts", "Właściwości — Wykresy"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_pos = QComboBox()
             _populate_combo(cmb_pos, ["Pod tabelą", "Nad tabelą", "Osobna strona po tabeli"], self.cfg.get("charts_position", "Pod tabelą"))
             cmb_pos.currentIndexChanged.connect(lambda _i, cb=cmb_pos: (
@@ -5629,6 +6081,7 @@ class ReportDesignerWidget(QWidget):
             c_info = self.cfg["charts"][sub]
             self.lbl_props_header.setText(t_bi(f"Chart — {c_info['label']}", f"Wykres — {c_info['label']}"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
             chk_en = QCheckBox(t_bi("Include this chart in report", "Generuj ten wykres w raporcie"))
             chk_en.setChecked(bool(c_info["enabled"]))
@@ -5691,7 +6144,7 @@ class ReportDesignerWidget(QWidget):
                 self._schedule_preview_refresh(),
             ))
 
-            form.addRow("", chk_en)
+            form.addRow(chk_en)
             form.addRow(t_bi("Heading:", "Nagłówek:"), ed_lbl)
             form.addRow(t_bi("Width:", "Szerokość:"), sp_w)
             form.addRow(t_bi("Quick width:", "Szybka szer.:"), w_quick)
@@ -5715,6 +6168,7 @@ class ReportDesignerWidget(QWidget):
         elif kind == "prop_sources" or (kind == "folder" and sub == "sources"):
             self.lbl_props_header.setText(t_bi("Properties — Data Sources", "Właściwości — Źródła danych"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_src = QComboBox()
             _populate_combo(
                 cmb_src,
@@ -5802,6 +6256,7 @@ class ReportDesignerWidget(QWidget):
         elif kind == "prop_group":
             self.lbl_props_header.setText(t_bi("Properties — Grouping & Pagination", "Właściwości — Grupowanie i podział"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_grp = QComboBox()
             _populate_combo(
                 cmb_grp,
@@ -5857,13 +6312,14 @@ class ReportDesignerWidget(QWidget):
 
             form.addRow(t_bi("Group by:", "Grupuj wg:"), cmb_grp)
             form.addRow(t_bi("Pages:", "Strony:"), chk_pm)
-            form.addRow("", chk_ov)
-            form.addRow("", chk_ov_charts)
+            form.addRow(chk_ov)
+            form.addRow(chk_ov_charts)
             lay.addLayout(form)
 
         elif kind == "prop_sort":
             self.lbl_props_header.setText(t_bi("Properties — Sorting", "Właściwości — Sortowanie"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_s = QComboBox()
             col_map = _report_col_map()
             for ck, _ in REPORT_AVAILABLE_COLUMNS:
@@ -5884,12 +6340,13 @@ class ReportDesignerWidget(QWidget):
                 self._schedule_preview_refresh(),
             ))
             form.addRow(t_bi("Column:", "Kolumna:"), cmb_s)
-            form.addRow("", chk_asc)
+            form.addRow(chk_asc)
             lay.addLayout(form)
 
         elif kind == "prop_filter":
             self.lbl_props_header.setText(t_bi("Properties — Filtering", "Właściwości — Filtrowanie"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             cmb_qa = QComboBox()
             _populate_combo(cmb_qa, ["Wszystkie", "Tylko PASS", "Tylko FAIL"], self.cfg.get("filter_qa", "Wszystkie"))
             cmb_qa.currentIndexChanged.connect(lambda _i, cb=cmb_qa: (
@@ -5917,6 +6374,7 @@ class ReportDesignerWidget(QWidget):
             blk = self.cfg["custom_blocks"][sub]
             self.lbl_props_header.setText(t_bi("Properties — Custom Block", "Właściwości — Własny blok"))
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             ed_h = QLineEdit(blk.get("heading", ""))
             ed_h.textChanged.connect(lambda t, idx=sub: (
                 self.cfg["custom_blocks"][idx].__setitem__("heading", t),
@@ -5936,7 +6394,7 @@ class ReportDesignerWidget(QWidget):
             ))
             form.addRow(t_bi("Heading:", "Nagłówek:"), ed_h)
             form.addRow(t_bi("Content:", "Treść:"), ed_body)
-            form.addRow("", chk_pb)
+            form.addRow(chk_pb)
             lay.addLayout(form)
 
         lay.addStretch()
@@ -6001,7 +6459,7 @@ class ReportDesignerWidget(QWidget):
 
     def _on_more_menu(self):
         menu = QMenu(self)
-        act_sync = QAction(t_bi("Sync header from 'Project & Metadata'", "Synchronizuj nagłówek z 'Projekt i Metadane'"), self)
+        act_sync = QAction(t_bi("Sync header from 'Project && Metadata'", "Synchronizuj nagłówek z 'Projekt i Metadane'"), self)
         act_sync.triggered.connect(lambda: self.sync_from_project_metadata(refresh=True, force=True))
         act_save = QAction(t_bi("Save report template…", "Zapisz szablon raportu…"), self)
         act_save.triggered.connect(self._save_template_dialog)
@@ -10753,8 +11211,7 @@ class SekonicLAB(QMainWindow):
         self.spin_interval.setSingleStep(0.05)
         self.spin_interval.setValue(0.05)
         self.spin_interval.setSuffix(" s")
-        self.spin_interval.setMinimumWidth(130)
-        self.spin_interval.setFixedWidth(132)
+        self.spin_interval.setFixedWidth(105)
 
         self.lbl_n = QLabel("Measurements N:")
         self.lbl_n.setStyleSheet(f"color: {GEMINI_TEXT_MUTED}; background: transparent; font-weight: 600;")
@@ -10762,8 +11219,7 @@ class SekonicLAB(QMainWindow):
         self.spin_count.setRange(0, 100000)
         self.spin_count.setValue(1)
         self.spin_count.setToolTip("Number of samples in series (0 = infinite)")
-        self.spin_count.setMinimumWidth(102)
-        self.spin_count.setFixedWidth(104)
+        self.spin_count.setFixedWidth(82)
 
         self.chk_continuous_mode = QCheckBox("Continuous")
         self.chk_continuous_mode.setStyleSheet("background: transparent;")
@@ -10886,10 +11342,8 @@ class SekonicLAB(QMainWindow):
         spd_ctrl.addWidget(self.lbl_band_summary)
         tab_spd_lay.addLayout(spd_ctrl)
 
-        self.fig_spd = Figure(
-            figsize=(10, 4), dpi=100, facecolor="#131314",
-            subplotpars=SubplotParams(left=0.075, right=0.985, top=0.91, bottom=0.13, hspace=0.28),
-        )
+        self.fig_spd = Figure(figsize=(10, 4), dpi=100, facecolor="#131314")
+        self.fig_spd.margins_px = (66, 14, 32, 48, 0, 46)
         self.canvas_spd = FigureCanvas(self.fig_spd)
         tab_spd_lay.addWidget(self.canvas_spd)
         tabs.addTab(tab_spd, "1. Spektrogram SPD")
@@ -10912,10 +11366,8 @@ class SekonicLAB(QMainWindow):
         cie_ctrl.addStretch()
         tab_cie_lay.addLayout(cie_ctrl)
 
-        self.fig_cie = Figure(
-            figsize=(10, 4.2), dpi=100, facecolor="#131314",
-            subplotpars=SubplotParams(left=0.065, right=0.985, top=0.90, bottom=0.13, wspace=0.22),
-        )
+        self.fig_cie = Figure(figsize=(10, 4.2), dpi=100, facecolor="#131314")
+        self.fig_cie.margins_px = (62, 14, 32, 48, 78, 0)
         self.canvas_cie = FigureCanvas(self.fig_cie)
         tab_cie_lay.addWidget(self.canvas_cie)
         tabs.addTab(tab_cie, "2. CIE 1931 && SDCM")
@@ -10932,10 +11384,8 @@ class SekonicLAB(QMainWindow):
         tm30_ctrl.addStretch()
         tab_tm30_lay.addLayout(tm30_ctrl)
 
-        self.fig_tm30 = Figure(
-            figsize=(10, 4.2), dpi=100, facecolor="#131314",
-            subplotpars=SubplotParams(left=0.04, right=0.985, top=0.88, bottom=0.18, wspace=0.22),
-        )
+        self.fig_tm30 = Figure(figsize=(10, 4.2), dpi=100, facecolor="#131314")
+        self.fig_tm30.margins_px = (20, 14, 32, 48, 78, 0)
         self.canvas_tm30 = FigureCanvas(self.fig_tm30)
         tab_tm30_lay.addWidget(self.canvas_tm30)
         tabs.addTab(tab_tm30, "3. TM-30")
@@ -10952,10 +11402,8 @@ class SekonicLAB(QMainWindow):
         cri_ctrl.addStretch()
         tab_cri_lay.addLayout(cri_ctrl)
 
-        self.fig_cri = Figure(
-            figsize=(10, 4), dpi=100, facecolor="#131314",
-            subplotpars=SubplotParams(left=0.07, right=0.985, top=0.90, bottom=0.22),
-        )
+        self.fig_cri = Figure(figsize=(10, 4), dpi=100, facecolor="#131314")
+        self.fig_cri.margins_px = (62, 14, 32, 60, 0, 0)
         self.canvas_cri = FigureCanvas(self.fig_cri)
         tab_cri_lay.addWidget(self.canvas_cri)
         tabs.addTab(tab_cri, "4. CRI (R1–R15)")
@@ -10968,6 +11416,9 @@ class SekonicLAB(QMainWindow):
 
         for _cv in (self.canvas_spd, self.canvas_cie, self.canvas_tm30, self.canvas_cri, self.canvas_trend, self.canvas_ies):
             _cv.setMinimumHeight(80)
+            # Wykres zabiera całe wolne miejsce. Bez tego puste pasy zostawały nad nim i pod nim.
+            _cv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            _cv.mpl_connect("resize_event", lambda event: _fit_figure_margins(event.canvas.figure))
         return tabs
 
     def _build_unified_table_panel(self) -> QFrame:
@@ -11185,7 +11636,7 @@ class SekonicLAB(QMainWindow):
         """Buduje prawy panel inspektora w stylu Capture (nagłówek + pionowy pasek kategorii + QStackedWidget)."""
         frame = QFrame()
         frame.setObjectName("InspectorPanel")
-        frame.setMinimumWidth(390)
+        frame.setMinimumWidth(390)   # po ustawieniu języka i czcionki: _fit_inspector_width()
         outer = QVBoxLayout(frame)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -11239,6 +11690,32 @@ class SekonicLAB(QMainWindow):
         body.addWidget(self.inspector_stack, 1)
         outer.addLayout(body, 1)
         return frame
+
+    def _fit_inspector_width(self):
+        """Panel boczny nie może być węższy niż jego najszerszy przycisk, bo treść byłaby ucięta z prawej strony."""
+        needed = 0
+        for i in range(self.inspector_stack.count()):
+            page = self.inspector_stack.widget(i)
+            content = page.widget() if isinstance(page, QScrollArea) else page
+            content.ensurePolished()
+            needed = max(needed, content.minimumSizeHint().width())
+        scroll_bar = self.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+        self.inspector_frame.setMinimumWidth(min(620, max(390, self.inspector_nav.width() + needed + scroll_bar + 6)))
+        for splitter in (self.qa_h_splitter, self.ies_h_splitter):
+            column = splitter.widget(0)
+            column.widget().ensurePolished()
+            column.setMinimumWidth(min(380, max(210, column.widget().minimumSizeHint().width() + scroll_bar + 2)))
+        # Bez tego kolumny zakładki 6 nachodziły na siebie w wąskim oknie
+        columns = [self.ies_h_splitter.widget(i).minimumWidth() for i in range(self.ies_h_splitter.count())]
+        self.tabs.setMinimumWidth(sum(columns) + 2 * self.ies_h_splitter.handleWidth() + 26)
+        # Węższe okno nakładałoby na siebie przyciski górnego paska; na mniejszym ekranie okno i tak musi się zmieścić
+        self.centralWidget().layout().activate()
+        needed = self.centralWidget().minimumSizeHint().width()
+        self.setMinimumWidth(max(1180, min(needed, self.screen().availableGeometry().width())))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_inspector_width()
 
     def _on_inspector_category_changed(self, row: int):
         cats = self.inspector_categories_localized()
@@ -11516,9 +11993,48 @@ class SekonicLAB(QMainWindow):
         self.btn_kpi_right.clicked.connect(lambda: self._move_selected_kpi_tile(1))
         self.btn_kpi_reset.clicked.connect(self._reset_kpi_tile_order)
 
-        scroll.setWidget(self.kpi_cards_container)
+        # Dane, które ma tylko pomiar z GL SPECTIS (widoczne tylko przy takim pomiarze)
+        self.grp_gl_data = QGroupBox("GL SPECTIS")
+        gl_lay = QVBoxLayout(self.grp_gl_data)
+        self.lbl_gl_data = QLabel()
+        self.lbl_gl_data.setTextFormat(Qt.RichText)
+        self.lbl_gl_data.setWordWrap(True)
+        self.lbl_gl_data.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_gl_data.setStyleSheet("font-size: 11px;")
+        gl_lay.addWidget(self.lbl_gl_data)
+        self.grp_gl_data.hide()
+
+        content = QWidget()
+        content_lay = QVBoxLayout(content)
+        content_lay.setContentsMargins(0, 0, 0, 0)
+        content_lay.setSpacing(6)
+        content_lay.addWidget(self.kpi_cards_container, 1)
+        content_lay.addWidget(self.grp_gl_data)
+        scroll.setWidget(content)
         lay.addWidget(scroll, 1)
         return page
+
+    def _update_gl_data_ui(self, res: Optional[MeasurementResult]):
+        """Wskaźniki GL spoza kafelków i stan miernika dla pomiaru z GL SPECTIS."""
+        self.grp_gl_data.setVisible(res is not None and bool(res.gl_data))
+        if res is None or not res.gl_data:
+            return
+        results = {name: value for name, _, value in _gl_results(res)}
+        rows: List[Tuple[str, str]] = []
+        for name, label, unit in GL_PANEL_RESULTS:
+            number = _safe_float(results.get(name))
+            if number is not None:
+                rows.append((label, f"{number:.6g} {unit}".strip()))
+        device = {name: value.strip() for name, _, value in res.gl_data["status"]}
+        rows += [(name, value) for name, value in device.items() if value and not name.startswith("coefficient_y")]
+        table = "".join(
+            f"<tr><td>{html.escape(label)}</td><td align='right'>{html.escape(value)}</td></tr>" for label, value in rows
+        )
+        note = "" if device else "<p>" + t_bi(
+            "The meter did not send its own data (temperatures, integration time, calibration).",
+            "Miernik nie przysłał swoich danych (temperatury, czas integracji, kalibracja).",
+        ) + "</p>"
+        self.lbl_gl_data.setText(f"<table width='100%' cellspacing='0' cellpadding='2'>{table}</table>{note}")
 
     def _build_category_export_import(self) -> QWidget:
         """Kategoria 3: Eksport i Import + podsumowanie bieżącej sesji."""
@@ -11538,6 +12054,7 @@ class SekonicLAB(QMainWindow):
         self.lbl_sess_total = QLabel("0")
         self.lbl_sess_vis = QLabel("0")
         self.lbl_sess_base = QLabel("None")
+        self.lbl_sess_base.setWordWrap(True)
         self.lbl_sess_dirty = QLabel("No unsaved changes")
         self.lbl_sess_dirty.setStyleSheet(f"color: {GEMINI_GREEN}; font-weight: 600;")
 
@@ -11559,8 +12076,9 @@ class SekonicLAB(QMainWindow):
         sum_lay.addRow(self._sess_form_labels[1], self.lbl_sess_vis)
         sum_lay.addRow(self._sess_form_labels[2], self.lbl_sess_base)
         sum_lay.addRow(self._sess_form_labels[3], self.lbl_sess_dirty)
-        sum_lay.addRow(self._sess_form_labels[4], self.lbl_export_proj_dir)
-        sum_lay.addRow("", self.btn_choose_export_base)
+        sum_lay.addRow(self._sess_form_labels[4])
+        sum_lay.addRow(self.lbl_export_proj_dir)
+        sum_lay.addRow(self.btn_choose_export_base)
         lay.addWidget(self.grp_sess_sum)
 
         # Projekt / Sesja
@@ -11597,7 +12115,7 @@ class SekonicLAB(QMainWindow):
         lay.addWidget(grp_proj)
 
         # Dane pomiarowe
-        self.grp_data_io = QGroupBox("Measurement Data & Charts")
+        self.grp_data_io = QGroupBox("Measurement Data && Charts")
         d_lay = QVBoxLayout(self.grp_data_io)
         d_lay.setSpacing(6)
 
@@ -11858,13 +12376,11 @@ class SekonicLAB(QMainWindow):
         lay.addStretch()
         self.lbl_ogson_logo = QLabel()
         self.lbl_ogson_logo.setAlignment(Qt.AlignCenter)
-        # Logo ma czarne litery i przezroczyste tło, więc na ciemnym oknie potrzebuje białego podkładu
-        self.lbl_ogson_logo.setStyleSheet("background-color: #FFFFFF; border-radius: 8px; padding: 8px;")
         self.lbl_ogson_logo.setPixmap(_ogson_logo_pixmap(self.devicePixelRatioF()))
         self.lbl_copyright = QLabel("Copyright OGSON fixtures studio")
         self.lbl_copyright.setAlignment(Qt.AlignCenter)
         self.lbl_copyright.setStyleSheet(f"color: {GEMINI_TEXT_MUTED}; font-size: 11px;")
-        lay.addWidget(self.lbl_ogson_logo, 0, Qt.AlignHCenter)
+        lay.addWidget(self.lbl_ogson_logo)
         lay.addWidget(self.lbl_copyright)
 
         self._update_source_panels()
@@ -12360,7 +12876,7 @@ class SekonicLAB(QMainWindow):
         self.cmb_spd_scale.setCurrentIndex(max(0, cur_scale_idx))
         self.cmb_spd_scale.blockSignals(False)
         self.chk_show_ref_spd.setText("Blackbody / Daylight")
-        self.chk_show_baseline_spd.setText(t_bi("Baseline & ΔSPD", "Wzorzec i ΔSPD"))
+        self.chk_show_baseline_spd.setText(t_bi("Baseline && ΔSPD", "Wzorzec i ΔSPD"))
         self.chk_cie_overlay.setText(t_bi("All visible measurements on CIE diagram", "Wszystkie widoczne pomiary na diagramie CIE"))
         self.chk_cie_labels.setText(t_bi("Name labels on zoom", "Etykiety nazw na zbliżeniu"))
         self.chk_tm30_overlay.setText(t_bi("Compare all visible measurements on TM-30 chart", "Porównaj wszystkie widoczne pomiary na wykresie TM-30"))
@@ -12407,7 +12923,7 @@ class SekonicLAB(QMainWindow):
             ]
             for lbl_w, txt in zip(self._ies_meta_labels, ies_m_lbls):
                 lbl_w.setText(txt)
-            self.grp_ies_geom.setTitle(t_bi("2. Measurement Geometry & Beam Model", "2. Geometria pomiaru i model wiązki"))
+            self.grp_ies_geom.setTitle(t_bi("2. Measurement Geometry && Beam Model", "2. Geometria pomiaru i model wiązki"))
             ies_g_lbls = [
                 t_bi("Measurement Distance d [m]:", "Odległość pomiaru d [m]:"),
                 t_bi("C-Plane Symmetry:", "Symetria płaszczyzn C:"),
@@ -12446,11 +12962,14 @@ class SekonicLAB(QMainWindow):
             self.cmb_ies_vstep.setCurrentIndex(max(0, cur_vs))
             self.cmb_ies_vstep.blockSignals(False)
 
-            self.btn_pull_c800.setText(t_bi("↓ Pull E0, CCT & CRI from last measurement", "↓ Pobierz E0, CCT i CRI z ostatniego pomiaru"))
+            self.btn_pull_c800.setText(t_bi("↓ Pull E0, CCT && CRI from last measurement", "↓ Pobierz E0, CCT i CRI z ostatniego pomiaru"))
             self.btn_synth_ies.setText(t_bi("⚙ Synthesize beam profile from E0 + Beam/Field", "⚙ Generuj profil wiązki z E0 + Beam/Field"))
             self.btn_gonio_step.setText(t_bi("📡 Measure selected angle with C-800 (I = E·d²)", "📡 Zmierz zaznaczony kąt z C-800 (I = E·d²)"))
             self.btn_save_ies.setText(t_bi("💾 Save .IES File (IESNA LM-63-2002)", "💾 Zapisz plik .IES (IESNA LM-63-2002)"))
-            self.grp_ies_mid.setTitle(t_bi("3. Candela Matrix I(C, γ) [cd] (click cell to measure with C-800)", "3. Macierz światłości I(C, γ) [cd] (kliknij komórkę aby zmierzyć kąt z C-800)"))
+            self.grp_ies_mid.setTitle(t_bi("3. Candela Matrix I(C, γ) [cd]", "3. Macierz światłości I(C, γ) [cd]"))
+            self.lbl_ies_mid_hint.setText(t_bi(
+                "Click a cell to measure that angle with the C-800.", "Kliknij komórkę, aby zmierzyć ten kąt z C-800.",
+            ))
             self.grp_ies_right.setTitle(t_bi("4. Polar Candela Diagram", "4. Krzywa światłości (Polar Candela Diagram)"))
 
         # 5. Złączona tabela pomiarów
@@ -12574,7 +13093,7 @@ class SekonicLAB(QMainWindow):
         self.btn_import_csv.setText(t_bi("📥 Import CSV Measurements…", "📥 Importuj pomiary CSV…"))
         self.btn_export_json.setText(t_bi("💾 Save Project JSON (session + metadata)", "💾 Zapisz projekt JSON (sesja + metadane)"))
         self.btn_clear.setText(t_bi("🗑 Clear Session Data", "🗑 Wyczyść dane sesji"))
-        self.grp_data_io.setTitle(t_bi("Measurement Data & Charts", "Dane pomiarowe i wykresy"))
+        self.grp_data_io.setTitle(t_bi("Measurement Data && Charts", "Dane pomiarowe i wykresy"))
         self.btn_export_csv.setText(t_bi("📊 Export CSV (GL Optics + SL_)", "📊 Eksport CSV (GL Optics + SL_)"))
         self.btn_export_csv.setToolTip(t_bi(
             "Two kinds of files: the GL Optics layout (spectrum, one measurement per file) and SL_… with all measurements and metrics",
@@ -12652,6 +13171,8 @@ class SekonicLAB(QMainWindow):
             self.btn_online_update.setText("Update")
         self._refresh_setup_driver_status()
 
+        self._fit_inspector_width()
+
         # Odświeżenie bieżących wykresów / paska stanu
         if self.current_result is not None:
             self._display_measurement(self.current_result, immediate=True)
@@ -12682,7 +13203,7 @@ class SekonicLAB(QMainWindow):
             self.lbl_sess_dirty.setStyleSheet(f"color: {GEMINI_GREEN}; font-weight: 600;")
         if hasattr(self, "lbl_export_proj_dir"):
             proj_dir = self._get_project_export_dir(create=False)
-            self.lbl_export_proj_dir.setText(str(proj_dir))
+            self.lbl_export_proj_dir.setText(_breakable_path(proj_dir))
             self.lbl_export_proj_dir.setToolTip(str(proj_dir))
 
     def _build_qa_and_burnin_tab(self) -> QWidget:
@@ -12759,6 +13280,7 @@ class SekonicLAB(QMainWindow):
 
         self.lbl_qa_banner = QLabel("OCZEKIWANIE NA POMIAR")
         self.lbl_qa_banner.setAlignment(Qt.AlignCenter)
+        self.lbl_qa_banner.setWordWrap(True)
         self.lbl_qa_banner.setStyleSheet(
             "background-color: #282A2C; color: #8E918F; font-size: 16px; "
             "font-weight: 700; padding: 12px; border-radius: 8px; border: 1px solid #3C4043;"
@@ -12779,14 +13301,11 @@ class SekonicLAB(QMainWindow):
             "Statystyki serii: wykonaj min. 2 pomiary, aby obliczyć dryf CCT, Δuv i spadki strumienia."
         )
         self.lbl_series_stats.setStyleSheet("color: #C4C7C5; font-weight: 600;")
+        self.lbl_series_stats.setWordWrap(True)
         right_lay.addWidget(self.lbl_series_stats)
 
-        self.fig_trend = Figure(
-            figsize=(8, 4),
-            dpi=100,
-            facecolor="#131314",
-            subplotpars=SubplotParams(left=0.095, right=0.985, top=0.95, bottom=0.13, hspace=0.24),
-        )
+        self.fig_trend = Figure(figsize=(8, 4), dpi=100, facecolor="#131314")
+        self.fig_trend.margins_px = (76, 14, 12, 48, 0, 12)
         self.canvas_trend = FigureCanvas(self.fig_trend)
         right_lay.addWidget(self.canvas_trend)
 
@@ -12823,6 +13342,7 @@ class SekonicLAB(QMainWindow):
         self.grp_ies_meta = QGroupBox("1. Luminaire Metadata (IESNA LM-63-2002)")
         grp_meta = self.grp_ies_meta
         f_meta = QFormLayout(grp_meta)
+        f_meta.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.ed_ies_manufac = QLineEdit("Custom Lighting")
         self.ed_ies_lumcat = QLineEdit("SPOT-LED-300W")
         self.ed_ies_luminaire = QLineEdit("LED Stage & Studio Luminaire")
@@ -12863,9 +13383,10 @@ class SekonicLAB(QMainWindow):
             f_meta.addRow(lbl_w, fld_w)
         left_lay.addWidget(grp_meta)
 
-        self.grp_ies_geom = QGroupBox("2. Measurement Geometry & Beam Model")
+        self.grp_ies_geom = QGroupBox("2. Measurement Geometry && Beam Model")
         grp_geom = self.grp_ies_geom
         f_geom = QFormLayout(grp_geom)
+        f_geom.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
         self.spin_ies_dist = QDoubleSpinBox()
         self.spin_ies_dist.setRange(0.1, 100.0)
@@ -12929,7 +13450,7 @@ class SekonicLAB(QMainWindow):
             f_geom.addRow(lbl_w, fld_w)
         left_lay.addWidget(grp_geom)
 
-        self.btn_pull_c800 = QPushButton("↓ Pull E0, CCT & CRI from last measurement")
+        self.btn_pull_c800 = QPushButton("↓ Pull E0, CCT && CRI from last measurement")
         self.btn_pull_c800.clicked.connect(self._ies_import_from_last_measurement)
 
         self.btn_synth_ies = QPushButton("⚙ Synthesize beam profile from E0 + Beam/Field")
@@ -12950,9 +13471,13 @@ class SekonicLAB(QMainWindow):
         left_lay.addStretch()
         left_scroll.setWidget(left_container)
 
-        self.grp_ies_mid = QGroupBox("3. Candela Matrix I(C, γ) [cd] (click cell to measure with C-800)")
+        self.grp_ies_mid = QGroupBox("3. Candela Matrix I(C, γ) [cd]")
         mid_box = self.grp_ies_mid
         mid_lay = QVBoxLayout(mid_box)
+        self.lbl_ies_mid_hint = QLabel("Click a cell to measure that angle with the C-800.")
+        self.lbl_ies_mid_hint.setWordWrap(True)
+        self.lbl_ies_mid_hint.setStyleSheet("color: #8E918F;")
+        mid_lay.addWidget(self.lbl_ies_mid_hint)
         self.table_ies = QTableWidget(0, 0)
         self.table_ies.setAlternatingRowColors(True)
         self.table_ies.itemChanged.connect(self._on_ies_table_edited)
@@ -12970,14 +13495,11 @@ class SekonicLAB(QMainWindow):
         right_lay = QVBoxLayout(right_box)
         self.lbl_ies_summary = QLabel("Peak: — cd | Strumień: — lm | Beam: —° | Field: —°")
         self.lbl_ies_summary.setStyleSheet("color: #C4C7C5; font-weight: 700;")
+        self.lbl_ies_summary.setWordWrap(True)
         right_lay.addWidget(self.lbl_ies_summary)
 
-        self.fig_ies = Figure(
-            figsize=(5, 4.5),
-            dpi=100,
-            facecolor="#131314",
-            subplotpars=SubplotParams(left=0.08, right=0.92, top=0.92, bottom=0.08),
-        )
+        self.fig_ies = Figure(figsize=(5, 4.5), dpi=100, facecolor="#131314")
+        self.fig_ies.margins_px = (34, 34, 44, 30, 0, 0)
         self.canvas_ies = FigureCanvas(self.fig_ies)
         right_lay.addWidget(self.canvas_ies)
 
@@ -14231,6 +14753,7 @@ class SekonicLAB(QMainWindow):
     def _display_measurement(self, res: MeasurementResult, *, immediate: bool = False):
         self.current_result = res
         col_hex = self._measurement_color(res)
+        self._update_gl_data_ui(res)
 
         self.card_cct.set_data(f"{res.cct:.0f}", f"CIE xy: ({res.cie_x:.4f}, {res.cie_y:.4f})", color=col_hex)
         cci_color = cci_shift_qcolor(res.cci_numeric).name()
@@ -14318,6 +14841,7 @@ class SekonicLAB(QMainWindow):
             self._plot_debounce.start(50)
 
     def _finish_canvas_draw(self, canvas, sync: bool = False):
+        _fit_figure_margins(canvas.figure)
         if sync or self._sync_draw:
             canvas.draw()
         else:
@@ -15143,6 +15667,9 @@ class SekonicLAB(QMainWindow):
 
         ax3.set_ylabel("Lux [lx]", color="#C4C7C5", fontweight="bold")
         ax3.set_xlabel("Czas od startu serii [s]", color="#C4C7C5", fontweight="bold")
+        for ax in (ax1, ax2):
+            ax.tick_params(labelbottom=False)   # oś czasu jest wspólna, liczby pod górnymi wykresami nachodziły na dolne
+        self.fig_trend.align_ylabels()
 
         self._finish_canvas_draw(self.canvas_trend)
 
@@ -15926,6 +16453,7 @@ class SekonicLAB(QMainWindow):
                 name=str(entry.get("name") or f"Import #{idx}")[:160],
                 visible=bool(entry.get("visible", True)),
                 color=col_hex,
+                gl_data=load_gl_data(entry.get("gl_data")),
             )
             res._orig_index = orig_idx
             if from_old_version and self._update_from_old_version(res):
@@ -16233,6 +16761,7 @@ class SekonicLAB(QMainWindow):
             self.card_ssi, self.card_tm30, self.card_wl, self.card_delta,
         ):
             card.set_data("—", "")
+        self._update_gl_data_ui(None)
 
     def _toggle_history_floating(self):
         """Odpina złączoną tabelę jako osobne pływające okno lub dokuje ją z powrotem pod wykresami."""
@@ -16344,6 +16873,9 @@ def _run_build_self_test(report_path: str) -> int:
                 raise RuntimeError("raport PDF nie powstał")
             pdf_size = pdf.stat().st_size
         html_size = len(win.report_widget.render_html_report(for_qpdf=False))
+        gl_values = {name: value for name, _, value in _gl_results(res)}
+        if ET.fromstring(build_gl_mmg_xml([(res, "#00FF00")]).encode("utf-8")).tag != "measurement_group" or gl_values["Rf"] == "NaN":
+            raise RuntimeError("eksport MMG nie działa")
         return f"CCT {res.cct:.0f} K, Ra {res.ra:.1f}, R15 {res.cri_samples[15]:.1f}, PDF {pdf_size} B, HTML {html_size} znaków"
 
     check("biblioteki USB", usb_libraries)

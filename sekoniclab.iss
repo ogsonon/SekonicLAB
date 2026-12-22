@@ -1,5 +1,5 @@
 ﻿; Instalator SekonicLAB (Inno Setup 6). Zwykle uruchamia go kompiluj.py.
-; Ręcznie: ISCC.exe /DAppVersion=1.0.10 sekoniclab.iss
+; Ręcznie: ISCC.exe /DAppVersion=1.1.0 sekoniclab.iss
 ; AppId musi zostać bez zmian: dzięki niemu instalator aktualizuje wersję 1.0.7 i starsze zamiast dodawać drugą kopię.
 
 #ifndef AppVersion
